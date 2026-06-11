@@ -1,0 +1,132 @@
+CREATE OR ALTER VIEW dbo.vw_EjercidoFarmaciasArticulo
+AS
+WITH ProyectoCentro AS (
+    SELECT * FROM (VALUES
+        ('METROCDMX',  '7151'),
+        ('SEDENA',     '7158'),
+        ('SUBROGADAS', '5440')
+    ) AS x(Proyecto, CentroContable)
+)
+
+-- Bloque 1: Recetas (entrega física en mostrador, incluye parciales con vale)
+SELECT
+    df.Proyecto,
+    ISNULL(df.FechaSurtida, df.FechaDispensacion) AS FechaDispensacion,
+    df.CodigoFarmacia,
+    df.FolioReceta                  AS Receta,    
+    df.CantidadEntregada,
+    ISNULL(pv.PrecioVenta, 1)       AS PrecioVenta,
+    (df.CantidadEntregada * ISNULL(pv.PrecioVenta, 1)) AS Total,
+    (df.CantidadEntregada *
+        CASE WHEN ISNULL(df.Costo, 0) IN (0, 1)
+             THEN ISNULL(ce.PMP, 1)
+             ELSE df.Costo END
+    )                               AS TotalCosto,
+	 df.CodigoMedicamento cod_articulo,	 
+	 'EMA' Tipo,
+	 df.Costo CostoUnitario
+FROM   DispensacionFarmacia df
+LEFT JOIN PreciosVentaProyecto pv
+       ON  pv.Proyecto       = df.Proyecto
+       AND pv.CodigoArticulo = df.CodigoMedicamento
+LEFT JOIN ProyectoCentro pc
+       ON  pc.Proyecto = df.Proyecto
+LEFT JOIN CostosEMALibra ce
+       ON  ce.CodigoEmpresa  = '01'
+       AND ce.CentroContable = pc.CentroContable
+       AND ce.CodigoArticulo = df.CodigoMedicamento
+WHERE  df.FechaDispensacion >= '2026-05-01'
+  AND  df.CantidadEntregada  > 0
+
+UNION ALL
+
+-- Bloque 2: Vales internos (surtido en farmacia propia)
+SELECT
+    vf.Proyecto,
+    ISNULL(vf.FechaSurtido, vf.registroCreacion) AS FechaDispensacion,
+    vf.CodigoFarmacia,
+    vf.FolioReceta                  AS Receta,
+    vf.CantidaSurtida               AS CantidadEntregada,
+    ISNULL(pv.PrecioVenta, 1)       AS PrecioVenta,
+    (vf.CantidaSurtida * ISNULL(pv.PrecioVenta, 1)) AS Total,
+    (vf.CantidaSurtida *
+        CASE WHEN ISNULL(vf.Costo, 0) IN (0, 1)
+             THEN ISNULL(ce.PMP, 1)
+             ELSE vf.Costo END
+    )                               AS TotalCosto,
+	vf.CodigoMedicamento cod_articulo,
+	'EMA' Tipo,
+	vf.Costo CostoUnitario
+FROM   valeFarmacia vf
+LEFT JOIN PreciosVentaProyecto pv
+       ON  pv.Proyecto       = vf.Proyecto
+       AND pv.CodigoArticulo = vf.CodigoMedicamento
+LEFT JOIN ProyectoCentro pc
+       ON  pc.Proyecto = vf.Proyecto
+LEFT JOIN CostosEMALibra ce
+       ON  ce.CodigoEmpresa  = '01'
+       AND ce.CentroContable = pc.CentroContable
+       AND ce.CodigoArticulo = vf.CodigoMedicamento
+WHERE  vf.Surtido = 1
+  AND  vf.registroCreacion >= '2026-05-01'
+  AND  NOT EXISTS (
+        SELECT 1 FROM MedikitDispensacion md
+        WHERE  md.NUR    = vf.Nur
+          AND  md.Status = 'Completado'
+  )
+
+UNION ALL
+
+-- Bloque 3: Vales externos (Benavides via Medikit)
+SELECT
+    vf.Proyecto,
+    md.CreatedDate                  AS FechaDispensacion,
+    CAST(md.NumeroSucursal AS NVARCHAR(50)) AS CodigoFarmacia,
+    vf.FolioReceta                  AS Receta,
+    md.Quantity                     AS CantidadEntregada,
+    ISNULL(pv.PrecioVenta, 1)       AS PrecioVenta,
+    (md.Quantity * ISNULL(pv.PrecioVenta, 1)) AS Total,
+    (md.Quantity *
+        COALESCE(NULLIF(md.PrecioBrutoUnitarioCliente, 0),
+                 NULLIF(md.PMP, 0),
+                 1)
+    )                               AS TotalCosto,
+	pv.CodigoArticulo cod_articulo,
+	'Benavides' tipo,
+	md.PrecioBrutoUnitarioCliente CostoUnitario
+FROM   MedikitDispensacion md
+INNER JOIN valeFarmacia vf
+       ON  vf.Nur = md.NUR
+LEFT JOIN PreciosVentaProyecto pv
+       ON  pv.Proyecto       = vf.Proyecto
+       AND pv.CodigoArticulo = vf.CodigoMedicamento
+WHERE  md.Status   = 'Completado'
+  AND  md.Quantity > 0
+  AND  vf.registroCreacion >= '2026-05-01'
+
+UNION ALL
+
+SELECT
+    dh.Proyecto,
+    dh.FechaDispensacion,
+    dh.CodigoFarmacia,
+    ISNULL(dh.FolioReceta, '')      AS Receta,
+    dh.CantidadEntregada,
+    COALESCE(pv.PrecioVenta, dh.Precio)                                 AS PrecioVenta,
+    (dh.CantidadEntregada * COALESCE(pv.PrecioVenta, dh.Precio))        AS Total,
+    (dh.CantidadEntregada * ISNULL(ce.PMP, 1))                          AS TotalCosto,
+	dh.CodigoMedicamento cod_articulo,
+	'EMA' Tipo,
+	 ce.PMP  CostoUnitario
+FROM   DispensacionHistorico dh
+LEFT JOIN PreciosVentaProyecto pv
+       ON  pv.Proyecto       = dh.Proyecto
+       AND pv.CodigoArticulo = dh.CodigoMedicamento
+LEFT JOIN ProyectoCentro pc
+       ON  pc.Proyecto = dh.Proyecto
+LEFT JOIN CostosEMALibra ce
+       ON  ce.CodigoEmpresa  = '01'
+       AND ce.CentroContable = pc.CentroContable
+       AND ce.CodigoArticulo = dh.CodigoMedicamento
+WHERE  dh.FechaDispensacion < '2026-05-01'
+  AND  dh.CodigoMedicamento <> 'N/A';  
